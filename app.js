@@ -3,7 +3,7 @@
    Ported from the Food_Improved_v4.xlsm macro (RefreshShoppingList).
    ===================================================================== */
 
-const MAX_MEALS = 8;               // meal slots a fresh week starts with
+const MAX_MEALS = 8;               // meal slots the very first week starts with (then set it in the Meal planner)
 const MAX_SLOTS = 20;              // most slots you can add
 const LS_STATE = "weeklyshop.state.v1";
 const LS_SETTINGS = "weeklyshop.settings.v1";
@@ -122,8 +122,62 @@ function top5(st) {
     .sort((a, b) => b.count - a.count || String(b.lastUsed).localeCompare(String(a.lastUsed)) || a.name.localeCompare(b.name)).slice(0, 5);
 }
 
+/* ---------------------------------------------------------------------
+   Recipe books — saved data is grouped per book (pure functions)
+   --------------------------------------------------------------------- */
+const tidy = (s) => String(s || "").replace(/\s+/g, " ").trim();
+// The book's existing spelling, so "Fast Food" and "fast food" stay one book.
+function canonBook(st, name) {
+  const n = tidy(name); if (!n) return "";
+  return st.books.find((b) => mealKey(b) === mealKey(n)) || n;
+}
+function addBook(st, name) {
+  const n = canonBook(st, name);
+  if (n && !st.books.includes(n)) { st.books.push(n); st.books.sort((a, b) => a.localeCompare(b)); }
+  return n;
+}
+// In memory the recipes are one list; on disk (and in the GitHub backup) they sit under their book.
+function toDisk(st) {
+  const { history, books, ...rest } = st;
+  const group = (book) => ({ book, recipes: history.filter((h) => mealKey(h.book) === mealKey(book))
+    .sort((a, b) => a.name.localeCompare(b.name)).map(({ book: _, ...r }) => r) });
+  const out = books.map(group);
+  const loose = group(""); if (loose.recipes.length) out.push(loose);
+  return { ...rest, recipeBooks: out };
+}
+// Reads the grouped format. Also merges any old-style "history" list, which is what you get
+// from data saved before this version (or by a device still running the old app).
+function fromDisk(data) {
+  const { recipeBooks, ...rest } = data;
+  const byName = new Map(), books = [...(rest.books || [])];
+  const put = (r) => {
+    const k = mealKey(r.name) || r.id, old = byName.get(k);
+    if (!old) return byName.set(k, r);
+    const [win, lose] = String(r.lastUsed || "") > String(old.lastUsed || "") ? [r, old] : [old, r];
+    const union = (a, b) => { const seen = new Set((a || []).map(cleanItem)); return [...(a || []), ...(b || []).filter((x) => !seen.has(cleanItem(x)))]; };
+    byName.set(k, { ...win, book: win.book || lose.book, page: win.page || lose.page, faff: win.faff || lose.faff,
+      count: Math.max(win.count || 0, lose.count || 0), ingredients: union(win.ingredients, lose.ingredients), extras: union(win.extras, lose.extras) });
+  };
+  (Array.isArray(recipeBooks) ? recipeBooks : []).forEach((g) => {
+    if (tidy(g.book)) books.push(g.book);
+    (g.recipes || []).forEach((r) => put({ ...r, book: tidy(g.book) }));
+  });
+  (Array.isArray(rest.history) ? rest.history : []).forEach(put);
+  return { ...rest, books, history: [...byName.values()] };
+}
+
+/* ---------------------------------------------------------------------
+   Shared ingredients (pure functions)
+   --------------------------------------------------------------------- */
+// Whole-word match that ignores plurals and quantities: "Chicken Thighs" finds "8 chicken thigh".
+const words = (s) => " " + cleanItem(s).replace(/[^\p{L}\p{N}&]+/gu, " ").trim().split(" ")
+  .map((w) => w.replace(/ies$/, "y").replace(/oes$/, "o").replace(/([^s])s$/, "$1")).join(" ") + " ";
+const usesIngredient = (lines, ing) => { const k = words(ing); return k.trim() !== "" && lines.some((l) => words(l).includes(k)); };
+const recipesUsing = (st, ing) => st.history.filter((h) => usesIngredient(h.ingredients, ing))
+  .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
 let state;
-const ui = { screen: "home", openMeals: new Set([0]), editMisc: false, shopBanner: "", kwFilter: "", kwOpen: false, settingsMsg: null, openHist: new Set(), histFilter: "", auto: {}, autoNote: {} };
+const ui = { screen: "home", openMeals: new Set([0]), editMisc: false, shopBanner: "", kwFilter: "", kwOpen: false, settingsMsg: null, openHist: new Set(), histFilter: "", autoNote: {}, openBooks: new Set(), sharePick: {} };
 
 function emptyMeal() { return { name: "", book: "", page: "", ingredients: "", extras: "", faff: 0, reuse: false }; }
 // A meal as stored once cooked (Weekly recipes "Used" list): keeps its extras and faff rating.
@@ -136,6 +190,7 @@ function freshState() {
 }
 
 function normalise() {
+  state = fromDisk(state);
   state.usedMeals = Array.isArray(state.usedMeals) ? state.usedMeals : [];
   state.aisles = state.aisles || [];
   state.keywords = state.keywords || [];
@@ -152,6 +207,13 @@ function normalise() {
     const { used, ...rest } = m; return rest;
   });
   if (state.shopping && !Array.isArray(state.shopping.items)) state.shopping = null;
+  state.shared = Array.isArray(state.shared) ? state.shared : [];
+  state.ignoredShared = Array.isArray(state.ignoredShared) ? state.ignoredShared : [];
+  state.mealCount = Math.min(MAX_SLOTS, Math.max(1, state.mealCount || state.meals.length));
+  // Tidy the book list and make every meal use one spelling of each book.
+  const found = state.books; state.books = [];
+  found.forEach((b) => addBook(state, b));
+  [...state.history, ...state.meals, ...state.usedMeals].forEach((m) => (m.book = addBook(state, m.book)));
 }
 
 function loadState() {
@@ -162,7 +224,7 @@ function loadState() {
   state = freshState(); normalise();
 }
 
-function save() { try { localStorage.setItem(LS_STATE, JSON.stringify(state)); } catch (e) {} }
+function save() { try { localStorage.setItem(LS_STATE, JSON.stringify(toDisk(state))); } catch (e) {} }
 
 // Any real change: stamp it, store it, and queue an automatic backup.
 function touch() { state.updatedAt = new Date().toISOString(); save(); scheduleBackup(); renderSyncLines(); }
@@ -220,7 +282,7 @@ async function ghPush(force = false) {
   }
   const body = {
     message: `Weekly Shop backup — ${new Date().toISOString()}`,
-    content: btoa(unescape(encodeURIComponent(JSON.stringify(state, null, 1)))),
+    content: btoa(unescape(encodeURIComponent(JSON.stringify(toDisk(state), null, 1)))),
     ...(remote ? { sha: remote.sha } : {})
   };
   const res = await timedFetch(ghUrl(g), { method: "PUT", headers: { ...ghHeaders(g), "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -331,7 +393,7 @@ async function loadSaved() {
 /* ---------------------------------------------------------------------
    Navigation
    --------------------------------------------------------------------- */
-const SCREENS = ["home", "shopping", "planner", "aisles", "recipes", "history", "settings"];
+const SCREENS = ["home", "shopping", "planner", "aisles", "recipes", "history", "shared", "settings"];
 function go(name) {
   ui.screen = name;
   SCREENS.forEach((s) => $("s-" + s).classList.toggle("active", s === name));
@@ -339,7 +401,7 @@ function go(name) {
   window.scrollTo(0, 0);
 }
 function render() {
-  ({ home: rHome, shopping: rShopping, planner: rPlanner, aisles: rAisles, recipes: rRecipes, history: rHistory, settings: rSettings })[ui.screen]();
+  ({ home: rHome, shopping: rShopping, planner: rPlanner, aisles: rAisles, recipes: rRecipes, history: rHistory, shared: rShared, settings: rSettings })[ui.screen]();
   renderSyncLines();
 }
 const bar = (title) => `<div class="bar"><button class="back" onclick="go('home')">‹ Home</button><h1>${esc(title)}</h1></div>`;
@@ -362,6 +424,7 @@ function rHome() {
       <button class="tile" onclick="go('planner')"><span class="ic">🍽️</span><span><div class="tt">Meal planner</div><div class="ts">${planned} of ${state.meals.length} meals planned</div></span></button>
       <button class="tile" onclick="go('aisles')"><span class="ic">🧭</span><span><div class="tt">Aisle planner</div><div class="ts">${state.aisles.length} aisles · ${state.keywords.length} keywords</div></span></button>
       <button class="tile" onclick="go('recipes')"><span class="ic">📖</span><span><div class="tt">Weekly recipes</div><div class="ts">${planned} recipe${planned === 1 ? "" : "s"} this week</div></span></button>
+      <button class="tile wide" onclick="go('shared')"><span class="ic">🥕</span><span><div class="tt">Shared Ingredients</div><div class="ts">${state.shared.length ? esc(state.shared.join(", ")) : "Pick ingredients to get meal suggestions"}</div></span></button>
       <button class="tile wide" onclick="go('history')"><span class="ic">🕘</span><span><div class="tt">Previous meals</div><div class="ts">${state.history.length ? `${state.history.length} meal${state.history.length === 1 ? "" : "s"} remembered · top: ${esc(top5(state)[0] ? top5(state)[0].name : "–")}` : "Builds up as you plan"}</div></span></button>
     </div>
     <div class="syncline"></div>`;
@@ -444,15 +507,14 @@ function mealSummary(m) {
 }
 
 function rPlanner() {
-  const books = [...new Set(state.meals.map((m) => (m.book || "").trim()).filter(Boolean))];
   const meals = state.meals.map((m, i) => `
     <div class="meal ${m.name.trim() ? "filled" : ""} ${m.reuse ? "reuse" : ""} ${ui.openMeals.has(i) ? "open" : ""}" id="meal-${i}">
       <button class="mhead" onclick="toggleMeal(${i})"><span class="mnum">${i + 1}</span>
         <span class="mtxt"><span class="mt" id="mt-${i}">${esc(m.name.trim() || "Meal " + (i + 1))}</span><span class="ms" id="ms-${i}">${esc(mealSummary(m))}</span></span><span class="chev">›</span></button>
       <div class="mbody">
         <label class="l">Meal name</label><input type="text" id="mn-${i}" value="${esc(m.name)}" autocomplete="off" oninput="onNameInput(${i},this.value)" onchange="onNameCommit(${i})" onfocus="renderSugs(${i})" placeholder="e.g. Greek salad">
-        <div class="sugs" id="sug-${i}"></div><div class="hint" id="auto-${i}">${ui.autoNote[i] ? AUTO_NOTE : ""}</div>
-        <div class="row2"><div><label class="l">Recipe book</label><input type="text" id="mb-${i}" list="books" value="${esc(m.book)}" oninput="editMeal(${i},'book',this.value)" placeholder="e.g. Fast food"></div>
+        <div class="sugs" id="sug-${i}"></div><div id="auto-${i}">${autoHtml(i)}</div>
+        <div class="row2"><div><label class="l">Recipe book</label><select id="mb-${i}" onchange="pickBook(${i},this)">${bookOptions(m.book)}</select></div>
         <div class="narrow"><label class="l">Page</label><input type="text" id="mp-${i}" inputmode="numeric" value="${esc(m.page)}" oninput="editMeal(${i},'page',this.value)" placeholder="18"></div></div>
         <label class="switch reusebox"><span><b>Meal to be re-used this week</b><small>Not cooked last week — ingredients are already bought, so they're left off the shopping list.</small></span><input type="checkbox" id="mr-${i}" ${m.reuse ? "checked" : ""} onchange="setReuse(${i},this.checked)"></label>
         <label class="l">Faff rating <span class="hintinline">— how much hassle is it? (1 easy · 5 lots of faff)</span></label>
@@ -464,11 +526,15 @@ function rPlanner() {
         <div class="chips ingchips" id="xc-${i}"></div>
         <div class="row2"><input type="text" id="xi-${i}" placeholder="Add an extra…" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();addExtra(${i})}"><button class="btn small ghost" style="flex:0 0 auto" onclick="addExtra(${i})">Add</button></div>
         <div class="row2" style="justify-content:flex-start"><button class="link" onclick="clearMeal(${i})">Clear this meal</button>${state.meals.length > 1 ? `<button class="link" style="color:var(--danger)" onclick="removeSlot(${i})">Remove this slot</button>` : ""}</div>
-      </div></div>`).join("");
+      </div></div>`);
+  meals.splice(Math.min(2, meals.length), 0, `<div class="sharebox" id="share-box"></div>`);
   const misc = state.misc.map((x, i) => `<button class="chip ${x.selected ? "on" : ""}" onclick="${ui.editMisc ? `delMisc(${i})` : `toggleMisc(${i})`}">${esc(x.name)}${ui.editMisc ? '<span class="x">✕</span>' : ""}</button>`).join("");
   $("v-planner").innerHTML = bar("Meal planner") +
-    `<p class="sub">Plan as many meals as you need (leave unused ones blank, or add/remove slots), tick the extras you need, then populate the list.</p>
-     <datalist id="books">${books.map((b) => `<option value="${esc(b)}">`).join("")}</datalist>` + meals +
+    `<div class="card countcard"><div><b>Meals this week</b><small>Sets how many meal slots are below</small></div>
+       <div class="stepper"><button class="ib" aria-label="One fewer meal" onclick="setMealCount(state.meals.length-1)" ${state.meals.length <= 1 ? "disabled" : ""}>−</button>
+       <input type="number" id="meal-count" min="1" max="${MAX_SLOTS}" inputmode="numeric" aria-label="Meals this week" value="${state.meals.length}" onchange="setMealCount(this.value)">
+       <button class="ib" aria-label="One more meal" onclick="setMealCount(state.meals.length+1)" ${state.meals.length >= MAX_SLOTS ? "disabled" : ""}>＋</button></div></div>
+     <p class="sub" style="margin-top:0">Fill in your meals, tick the extras you need, then populate the list.</p>` + meals.join("") +
     `<button class="btn ghost" style="margin-top:6px" onclick="addSlot()" ${state.meals.length >= MAX_SLOTS ? "disabled" : ""}>＋ Add another meal</button>
      <div class="secthead"><h2>Extras &amp; household</h2><button class="link" onclick="ui.editMisc=!ui.editMisc;rPlanner()">${ui.editMisc ? "Done" : "Edit list"}</button></div>
      <p class="hint" style="margin:-4px 0 10px">${ui.editMisc ? "Tap an item to delete it." : "Tap to highlight what you need this week (yellow = goes on the list)."}</p>
@@ -479,6 +545,40 @@ function rPlanner() {
      <div class="sticky"><button class="btn" onclick="populate()">Complete – populate shopping list</button></div>
      <div class="syncline"></div>`;
   state.meals.forEach((_, i) => { renderSugs(i); renderIngChips(i); renderExtraChips(i); });
+  renderShareBox();
+}
+
+const NEW_BOOK = "__new__";
+const bookOptions = (sel) => `<option value="">— No book —</option>` +
+  state.books.map((b) => `<option value="${esc(b)}" ${mealKey(b) === mealKey(sel) ? "selected" : ""}>${esc(b)}</option>`).join("") +
+  `<option value="${NEW_BOOK}">＋ Add new book…</option>`;
+// Returns the chosen book name, asking for one if "Add new book" was picked. null = cancelled.
+function chooseBook(value) {
+  if (value !== NEW_BOOK) return value;
+  const name = tidy(prompt("Name of the new recipe book:"));
+  return name ? addBook(state, name) : null;
+}
+function pickBook(i, sel) {
+  const b = chooseBook(sel.value);
+  if (b === null) { sel.value = state.meals[i].book; return; }
+  editMeal(i, "book", b);
+  state.meals.forEach((m, k) => { const el = $("mb-" + k); if (el) { el.innerHTML = bookOptions(m.book); } });
+}
+
+// The "number of meals" box: adds or removes slots, taking blank ones away first.
+function setMealCount(value) {
+  const n = Math.min(MAX_SLOTS, Math.max(1, Math.round(Number(value)) || state.meals.length));
+  const isFilled = (m) => !!(m.name.trim() || String(m.ingredients || "").trim() || String(m.extras || "").trim() || m.book || String(m.page).trim());
+  const meals = state.meals.slice();
+  for (let i = meals.length - 1; i >= 0 && meals.length > n; i--) if (!isFilled(meals[i])) meals.splice(i, 1);
+  if (meals.length > n) {
+    const lost = meals.slice(n).map((m) => m.name.trim() || "untitled").join(", ");
+    if (!confirm(`Reducing to ${n} meal${n === 1 ? "" : "s"} will remove: ${lost}. Continue?`)) return rPlanner();
+    meals.length = n;
+  }
+  while (meals.length < n) meals.push(emptyMeal());
+  state.meals = meals; state.mealCount = n;
+  ui.openMeals = new Set([0]); ui.autoNote = {}; touch(); rPlanner();
 }
 
 function toggleMeal(i) { ui.openMeals.has(i) ? ui.openMeals.delete(i) : ui.openMeals.add(i); const m = $("meal-" + i); if (m) m.classList.toggle("open", ui.openMeals.has(i)); }
@@ -489,6 +589,7 @@ function editMeal(i, field, val) {
   if (s) s.textContent = mealSummary(m);
   if (card) card.classList.toggle("filled", !!m.name.trim());
   if (field === "ingredients") renderIngChips(i);
+  if (field === "name" || field === "ingredients") renderShareBox();
 }
 const ingLines = (s) => String(s || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 // Show each ingredient as a chip; tap one to remove it (handy for auto-filled ingredients you don't need this week).
@@ -542,15 +643,15 @@ function removeIng(i, gi) {
 }
 function addSlot() {
   if (state.meals.length >= MAX_SLOTS) return;
-  state.meals.push(emptyMeal()); ui.openMeals = new Set([state.meals.length - 1]); touch(); rPlanner();
+  state.meals.push(emptyMeal()); state.mealCount = state.meals.length; ui.openMeals = new Set([state.meals.length - 1]); touch(); rPlanner();
   const el = $("meal-" + (state.meals.length - 1)); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 function removeSlot(i) {
   const m = state.meals[i], has = m.name.trim() || String(m.ingredients || "").trim();
   if (state.meals.length <= 1 || (has && !confirm(`Remove meal slot ${i + 1} (“${m.name.trim() || "untitled"}”)?`))) return;
-  state.meals.splice(i, 1); ui.openMeals = new Set(); ui.auto = {}; ui.autoNote = {}; touch(); rPlanner();
+  state.meals.splice(i, 1); state.mealCount = state.meals.length; ui.openMeals = new Set(); ui.autoNote = {}; touch(); rPlanner();
 }
-function clearMeal(i) { if (!confirm(`Clear meal ${i + 1}?`)) return; state.meals[i] = emptyMeal(); touch(); rPlanner(); }
+function clearMeal(i) { if (!confirm(`Clear meal ${i + 1}?`)) return; state.meals[i] = emptyMeal(); delete ui.autoNote[i]; touch(); rPlanner(); }
 function toggleMisc(i) { state.misc[i].selected = !state.misc[i].selected; touch(); rPlanner(); }
 function delMisc(i) { state.misc.splice(i, 1); touch(); rPlanner(); }
 function addMisc() {
@@ -561,10 +662,11 @@ function newWeek() {
   if (!confirm("Clear all meals and un-highlight the extras? Your aisles and extras list stay.")) return;
   const left = state.meals.filter((m) => m.name.trim() || String(m.ingredients || "").trim());
   const keep = left.length && confirm(`You have ${left.length} meal${left.length === 1 ? "" : "s"} you haven't cooked yet.\n\nOK = keep ${left.length === 1 ? "it" : "them"} in the new week as "re-used" (ingredients left off the shopping list).\nCancel = clear ${left.length === 1 ? "it" : "them"} too.`);
-  state.meals = Array.from({ length: Math.max(MAX_MEALS, keep ? left.length : 0) }, emptyMeal); state.usedMeals = [];
+  state.meals = Array.from({ length: Math.max(state.mealCount, keep ? left.length : 0) }, emptyMeal); state.usedMeals = [];
+  state.ignoredShared = []; ui.sharePick = {};
   if (keep) left.forEach((m, k) => { state.meals[k] = { ...m, reuse: true }; });
   state.misc.forEach((x) => (x.selected = false));
-  ui.openMeals = new Set([0]); ui.auto = {}; ui.autoNote = {}; touch(); rPlanner(); toast("Fresh week ready ✓");
+  ui.openMeals = new Set([0]); ui.autoNote = {}; touch(); rPlanner(); toast("Fresh week ready ✓");
 }
 
 function populate() {
@@ -604,7 +706,7 @@ function rRecipes() {
 function toggleUsed(i) {
   const m = state.meals[i];
   state.usedMeals.push(mealCopy(m));
-  state.meals[i] = emptyMeal(); delete ui.auto[i]; delete ui.autoNote[i];
+  state.meals[i] = emptyMeal(); delete ui.autoNote[i];
   touch(); backupSoon(); rRecipes();
 }
 // Undo: put it back in the first empty planner slot.
@@ -752,60 +854,68 @@ function restoreSettingsText() {
 }
 function resetAll() {
   if (!confirm("Reset EVERYTHING on this phone to the original spreadsheet data? Meals, extras, aisles and keywords will be replaced. Your Previous meals history is kept.")) return;
-  const keep = state.history; state = freshState(); normalise(); state.history = keep; touch(); ui.settingsMsg = "Reset to spreadsheet defaults (your Previous meals were kept)."; go("settings");
+  const { history, books, shared } = state; state = freshState(); Object.assign(state, { history, books, shared }); normalise(); touch(); ui.settingsMsg = "Reset to spreadsheet defaults (your Previous meals were kept)."; go("settings");
 }
 
 /* ---------------------------------------------------------------------
    PLANNER: recognise previous meals and fill in their ingredients
    --------------------------------------------------------------------- */
-const AUTO_NOTE = "Filled in from Previous meals — remove any ingredients or extras you don't need this week.";
-
-// Safe to overwrite the ingredients box if it's empty, or still exactly what we filled in earlier.
-function canFillIngredients(i) {
-  const m = state.meals[i], cur = String(m.ingredients || "").trim();
-  if (!cur) return true;
-  const a = ui.auto[i];
-  return !!(a && m.ingredients === a.text);
-}
+// What a saved recipe would put in each field of the planner.
+const recipeFields = (h) => ({ name: h.name, book: h.book || "", page: String(h.page || ""), ingredients: h.ingredients.join("\n"), extras: (h.extras || []).join("\n"), faff: h.faff || 0 });
+const FIELD_LABEL = { book: "recipe book", page: "page", ingredients: "ingredients", extras: "extras", faff: "faff rating" };
 
 // Update the meal's on-screen fields in place (no full redraw, so the keyboard/focus isn't disturbed).
 function refreshMealFields(i) {
   const m = state.meals[i], set = (id, v) => { const el = $(id); if (el) el.value = v; };
   const rc = $("mr-" + i); if (rc) rc.checked = !!m.reuse;
-  set("mn-" + i, m.name); set("mb-" + i, m.book); set("mp-" + i, m.page); set("mi-" + i, m.ingredients);
+  const mb = $("mb-" + i); if (mb) mb.innerHTML = bookOptions(m.book);
+  set("mn-" + i, m.name); set("mp-" + i, m.page); set("mi-" + i, m.ingredients);
   const t = $("mt-" + i), s = $("ms-" + i), c = $("meal-" + i), a = $("auto-" + i);
   if (t) t.textContent = m.name.trim() || "Meal " + (i + 1);
   if (s) s.textContent = mealSummary(m);
   if (c) c.classList.toggle("filled", !!m.name.trim());
-  if (a) a.textContent = ui.autoNote[i] ? AUTO_NOTE : "";
-  renderSugs(i); renderIngChips(i); renderExtraChips(i);
+  if (a) a.innerHTML = autoHtml(i);
+  renderSugs(i); renderIngChips(i); renderExtraChips(i); renderShareBox();
   const fs = $("fs-" + i); if (fs) fs.innerHTML = starsHtml(m.faff, `setFaffPlan(${i},`);
 }
 
+// Confirmation shown under the meal name after filling from a saved recipe.
+function autoHtml(i) {
+  const a = ui.autoNote[i]; if (!a) return "";
+  const n = a.values, ni = ingLines(n.ingredients).length, nx = ingLines(n.extras).length;
+  const got = [n.book ? "book: " + n.book : "no book saved", n.page ? "page " + n.page : "no page saved",
+    `${ni} ingredient${ni === 1 ? "" : "s"}`, nx ? `${nx} extra${nx === 1 ? "" : "s"}` : "", n.faff ? `faff ${n.faff}/5` : ""].filter(Boolean).join(" · ");
+  return `<div class="hint filled-note"><b>✓ Filled from Previous meals</b> — ${esc(got)}.${a.kept.length ? ` Kept what you had already entered for: ${esc(a.kept.join(", "))}.` : " Remove anything you don't need this week."}</div>`;
+}
+
+// Copy a saved recipe into a slot. A field is replaced if it is empty or still exactly what an
+// earlier autofill put there; anything you typed yourself is kept (unless override is true).
 function fillFromHistory(i, h, { override = false } = {}) {
-  const m = state.meals[i];
-  if (override) { m.name = h.name; if (h.book) m.book = h.book; if (h.page) m.page = h.page; }
-  else { if (!m.book.trim() && h.book) m.book = h.book; if (!String(m.page).trim() && h.page) m.page = h.page; }
-  m.ingredients = h.ingredients.join("\n");
-  m.extras = (h.extras || []).join("\n");
-  if (h.faff && (override || !m.faff)) m.faff = h.faff;
-  ui.auto[i] = { key: mealKey(h.name), text: m.ingredients };
-  ui.autoNote[i] = h.ingredients.length > 0 || (h.extras || []).length > 0;
+  const m = state.meals[i], was = m.auto || {}, next = recipeFields(h), kept = [];
+  for (const f of Object.keys(next)) {
+    const cur = m[f];
+    const free = f === "name" || override || !String(cur || "").trim() || cur === was[f];
+    if (free) m[f] = next[f];
+    else if (cur !== next[f] && next[f]) kept.push(FIELD_LABEL[f]);
+  }
+  m.auto = next;
+  ui.autoNote[i] = { values: next, kept };
   touch(); refreshMealFields(i);
 }
 
-function onNameInput(i, val) { editMeal(i, "name", val); renderSugs(i); }
+function onNameInput(i, val) { delete ui.autoNote[i]; const a = $("auto-" + i); if (a) a.innerHTML = ""; editMeal(i, "name", val); renderSugs(i); }
 
-// When you finish typing a name that matches a previous meal, fill in its saved ingredients.
+// When you finish typing a name that matches a previous meal, fill in everything saved for it.
 function onNameCommit(i) {
-  const m = state.meals[i], h = findHistory(state, m.name);
-  if (!h || !h.ingredients.length) return;
-  if (canFillIngredients(i) && m.ingredients !== h.ingredients.join("\n")) fillFromHistory(i, h);
+  const h = findHistory(state, state.meals[i].name);
+  if (h) fillFromHistory(i, h);
 }
 
 function pickHistory(i, id) {
   const h = state.history.find((x) => x.id === id); if (!h) return;
-  if (!canFillIngredients(i) && !confirm("Replace the ingredients and extras already in this meal with the saved ones?")) return;
+  const m = state.meals[i], was = m.auto || {};
+  const typed = ["ingredients", "extras"].some((f) => String(m[f] || "").trim() && m[f] !== was[f]);
+  if (typed && !confirm("Replace the ingredients and extras already in this meal with the saved ones?")) return;
   fillFromHistory(i, h, { override: true });
 }
 
@@ -817,8 +927,8 @@ function renderSugs(i) {
   if (!q) list = top5(state);
   else list = state.history.filter((h) => mealKey(h.name).includes(q) && h !== exact).sort((a, b) => b.count - a.count).slice(0, 5);
   let html = "";
-  if (exact && (exact.ingredients.length || (exact.extras || []).length) && (m.ingredients !== exact.ingredients.join("\n") || m.extras !== (exact.extras || []).join("\n")))
-    html += `<button class="sug" onclick="pickHistory(${i},'${exact.id}')">↻ Load saved ingredients &amp; extras</button>`;
+  if (exact && Object.entries(recipeFields(exact)).some(([f, v]) => f !== "name" && v && m[f] !== v))
+    html += `<button class="sug" onclick="pickHistory(${i},'${exact.id}')">↻ Load saved recipe in full</button>`;
   if (!q && list.length) html += `<span class="hint" style="width:100%;margin:0">From previous meals:</span>`;
   html += list.map((h) => `<button class="sug" onclick="pickHistory(${i},'${h.id}')">${esc(h.name)} <small>×${h.count}</small></button>`).join("");
   box.innerHTML = html;
@@ -831,29 +941,26 @@ const whereText = (h) => [h.book, h.page ? "p. " + h.page : ""].filter(Boolean).
 
 function rHistory() {
   const h = state.history;
-  $("v-history").innerHTML = bar("Previous meals") + (h.length
-    ? `<p class="sub">Every meal you've planned, with all the ingredients you've used for it. It grows each time you populate the shopping list.</p>
-       <div class="card"><h3>🏆 Top 5 recipes</h3>${top5(state).map((x, i) => `<div class="toprow"><span class="rk">${i + 1}</span><span class="tn"><b>${esc(x.name)}</b><small>${esc(whereText(x))}${x.faff ? " · Faff " + x.faff + "/5" : ""}</small></span><span class="cnt">×${x.count}</span></div>`).join("")}</div>
-       <div class="secthead"><h2>All meals (${h.length})</h2></div>
-       <input type="text" id="hist-filter" placeholder="Search meals or ingredients…" value="${esc(ui.histFilter)}" oninput="ui.histFilter=this.value;renderHistList()" autocomplete="off">
+  $("v-history").innerHTML = bar("Previous meals") + (h.length || state.books.length
+    ? `<p class="sub">Your saved recipes, filed by recipe book. Tap a book to open it. It grows each time you populate the shopping list.</p>
+       ${top5(state).length ? `<div class="card"><h3>🏆 Top 5 recipes</h3>${top5(state).map((x, i) => `<div class="toprow"><span class="rk">${i + 1}</span><span class="tn"><b>${esc(x.name)}</b><small>${esc(whereText(x))}${x.faff ? " · Faff " + x.faff + "/5" : ""}</small></span><span class="cnt">×${x.count}</span></div>`).join("")}</div>` : ""}
+       <div class="secthead"><h2>Recipe books (${h.length} meal${h.length === 1 ? "" : "s"})</h2><button class="link" onclick="newBook()">＋ Add book</button></div>
+       <input type="text" id="hist-filter" placeholder="Search meals, ingredients or books…" value="${esc(ui.histFilter)}" oninput="ui.histFilter=this.value;renderHistList()" autocomplete="off">
        <div id="hist-list" style="margin-top:12px"></div>`
     : `<div class="empty"><div class="big">🕘</div><b>Nothing here yet</b><p>Meals are saved automatically each time you tap <b>Complete – populate shopping list</b>, and their ingredients build up over time.</p><button class="btn" onclick="go('planner')">Go to Meal planner</button></div>`) +
     `<div class="syncline"></div>`;
   renderHistList();
 }
 
-function renderHistList() {
-  const box = $("hist-list"); if (!box) return;
-  const f = mealKey(ui.histFilter);
-  const rows = state.history.filter((h) => !f || mealKey(h.name).includes(f) || h.ingredients.some((g) => g.toLowerCase().includes(f)) || (h.book || "").toLowerCase().includes(f))
-    .sort((a, b) => String(b.lastUsed).localeCompare(String(a.lastUsed)) || a.name.localeCompare(b.name));
-  box.innerHTML = rows.length ? rows.map((h) => `
+function histCard(h) {
+  return `
     <div class="meal filled ${ui.openHist.has(h.id) ? "open" : ""}" id="hm-${h.id}">
       <button class="mhead" onclick="toggleHist('${h.id}')"><span class="mnum">${h.count}</span>
-        <span class="mtxt"><span class="mt">${esc(h.name)}</span><span class="ms">${esc(whereText(h))} · ${h.ingredients.length} ingredient${h.ingredients.length === 1 ? "" : "s"}</span></span><span class="chev">›</span></button>
+        <span class="mtxt"><span class="mt">${esc(h.name)}</span><span class="ms">${h.page ? "p. " + esc(h.page) + " · " : ""}${h.ingredients.length} ingredient${h.ingredients.length === 1 ? "" : "s"}</span></span><span class="chev">›</span></button>
       <div class="mbody">
         <p class="hint" style="margin:0 0 4px">Chosen ${h.count} time${h.count === 1 ? "" : "s"}${h.lastUsed ? " · last " + new Date(h.lastUsed).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : ""}</p>
-        <div class="row2"><div><label class="l">Recipe book</label><input type="text" value="${esc(h.book)}" onchange="histField('${h.id}','book',this.value)"></div>
+        <label class="l">Meal name</label><input type="text" value="${esc(h.name)}" onchange="histField('${h.id}','name',this.value)">
+        <div class="row2"><div><label class="l">Recipe book</label><select onchange="histBook('${h.id}',this)">${bookOptions(h.book)}</select></div>
         <div class="narrow"><label class="l">Page</label><input type="text" inputmode="numeric" value="${esc(h.page)}" onchange="histField('${h.id}','page',this.value)"></div></div>
         <label class="l">Saved ingredients — tap one to remove it</label>
         <div class="chips">${h.ingredients.length ? h.ingredients.map((g, gi) => `<button class="chip" onclick="histDelIng('${h.id}',${gi})">${esc(g)} <span class="x">✕</span></button>`).join("") : '<span class="hint">None yet.</span>'}</div>
@@ -862,11 +969,65 @@ function renderHistList() {
         <div class="chips">${(h.extras || []).length ? h.extras.map((g, gi) => `<button class="chip" onclick="histDelExtra('${h.id}',${gi})">${esc(g)} <span class="x">✕</span></button>`).join("") : '<span class="hint">None yet — add extras like garlic bread in the Meal planner.</span>'}</div>
         <label class="l" style="margin-top:12px">Faff rating</label><div class="stars">${starsHtml(h.faff, `setFaffHist('${h.id}',`)}</div>
         <div class="stack" style="margin-top:12px"><button class="btn" onclick="useMeal('${h.id}')">Add to this week's plan</button><button class="btn danger" onclick="histDelete('${h.id}')">Delete this meal</button></div>
-      </div></div>`).join("") : '<p class="hint">No meals match.</p>';
+      </div></div>`;
+}
+
+function renderHistList() {
+  const box = $("hist-list"); if (!box) return;
+  const f = mealKey(ui.histFilter);
+  const match = (h) => !f || mealKey(h.name).includes(f) || h.ingredients.some((g) => g.toLowerCase().includes(f)) || mealKey(h.book).includes(f);
+  const html = [...state.books, ""].map((book, bi) => {
+    const all = state.history.filter((h) => mealKey(h.book) === mealKey(book));
+    const rows = all.filter(match).sort((a, b) => a.name.localeCompare(b.name));
+    if (f ? !rows.length : (!book && !all.length)) return "";
+    const open = f || ui.openBooks.has(book);
+    return `<div class="book ${open ? "open" : ""}"><div class="bookhead">
+        <button class="bt" onclick="toggleBook(${bi},this)"><span class="chev">›</span><span class="bn">${esc(book || "No book noted")}</span><small>${rows.length}</small></button>
+        ${book ? `<button class="ib" aria-label="Rename book" onclick="renameBook(${bi})">✎</button>` : ""}
+        ${book && !all.length ? `<button class="ib" aria-label="Delete empty book" onclick="delBook(${bi})">✕</button>` : ""}</div>
+      <div class="bookbody">${rows.length ? rows.map(histCard).join("") : '<p class="hint">No saved meals in this book yet.</p>'}</div></div>`;
+  }).join("");
+  box.innerHTML = html || '<p class="hint">No meals match.</p>';
+}
+
+const bookAt = (bi) => state.books[bi] || "";
+function toggleBook(bi, btn) { const b = bookAt(bi); ui.openBooks.has(b) ? ui.openBooks.delete(b) : ui.openBooks.add(b); btn.closest(".book").classList.toggle("open"); }
+function newBook() {
+  const name = tidy(prompt("Name of the new recipe book:")); if (!name) return;
+  ui.openBooks.add(addBook(state, name)); touch(); backupSoon(); rHistory();
+}
+function renameBook(bi) {
+  const old = bookAt(bi), nv = tidy(prompt("Rename recipe book:", old)); if (!nv || nv === old) return;
+  const other = state.books.find((b) => b !== old && mealKey(b) === mealKey(nv));
+  if (other && !confirm(`"${other}" already exists. Move everything from "${old}" into it?`)) return;
+  state.books.splice(bi, 1);
+  const name = addBook(state, nv);
+  [...state.history, ...state.meals, ...state.usedMeals].forEach((m) => { if (mealKey(m.book) === mealKey(old)) { m.book = name; if (m.auto) m.auto.book = name; } });
+  ui.openBooks.add(name); ui.autoNote = {}; touch(); backupSoon(); rHistory();
+}
+function delBook(bi) {
+  const b = bookAt(bi);
+  if ([...state.meals, ...state.usedMeals].some((m) => mealKey(m.book) === mealKey(b))) return alert(`"${b}" is used by a meal in this week's plan.`);
+  if (!confirm(`Delete the empty book "${b}"?`)) return;
+  state.books.splice(bi, 1); touch(); backupSoon(); rHistory();
 }
 
 function toggleHist(id) { ui.openHist.has(id) ? ui.openHist.delete(id) : ui.openHist.add(id); const el = $("hm-" + id); if (el) el.classList.toggle("open", ui.openHist.has(id)); }
-function histField(id, field, val) { const h = state.history.find((x) => x.id === id); if (!h) return; h[field] = val.trim(); touch(); renderHistList(); }
+function histField(id, field, val) {
+  const h = state.history.find((x) => x.id === id); if (!h) return;
+  const v = tidy(val);
+  if (field === "name") {
+    const clash = findHistory(state, v);
+    if (!v || (clash && clash !== h)) { if (clash) alert(`There is already a saved meal called "${clash.name}".`); return renderHistList(); }
+    state.meals.forEach((m) => { if (mealKey(m.name) === mealKey(h.name)) m.name = v; });   // keep this week's plan linked
+  }
+  h[field] = v; touch(); renderHistList();
+}
+function histBook(id, sel) {
+  const h = state.history.find((x) => x.id === id); if (!h) return;
+  const b = chooseBook(sel.value); if (b === null) { sel.value = h.book; return; }
+  h.book = b; ui.openBooks.add(b); touch(); renderHistList();
+}
 function histDelExtra(id, gi) { const h = state.history.find((x) => x.id === id); if (!h) return; h.extras.splice(gi, 1); touch(); renderHistList(); }
 function histDelIng(id, gi) { const h = state.history.find((x) => x.id === id); if (!h) return; h.ingredients.splice(gi, 1); touch(); renderHistList(); }
 function histAddIng(id) {
@@ -879,6 +1040,96 @@ function histDelete(id) {
   const h = state.history.find((x) => x.id === id); if (!h || !confirm(`Delete "${h.name}" from Previous meals? Its saved ingredients and count will be lost.`)) return;
   state.history = state.history.filter((x) => x.id !== id); touch(); rHistory();
 }
+
+/* ---------------------------------------------------------------------
+   SHARED INGREDIENTS — the tab, and the suggestions in the Meal planner
+   --------------------------------------------------------------------- */
+const mealLabel = (h) => h.name + (h.book ? ` — ${h.book}${h.page ? " p. " + h.page : ""}` : "");
+const recipePreview = (h) => h ? `Ingredients: ${h.ingredients.join(", ")}` : "";
+// One drop-down of meals for a shared ingredient. si = index in state.shared; where = "plan" | "tab".
+function mealSelect(si, list, where) {
+  const key = state.shared[si], picked = list.find((h) => h.id === ui.sharePick[key]);
+  return `<select id="sh-${where}-${si}" aria-label="Meals using ${esc(key)}" onchange="pickShared(${si},'${where}',this.value)">
+      <option value="">Choose from ${list.length} meal${list.length === 1 ? "" : "s"}…</option>
+      ${list.map((h) => `<option value="${h.id}" ${picked === h ? "selected" : ""}>${esc(mealLabel(h))}</option>`).join("")}</select>
+    <div class="preview" id="sp-${where}-${si}">${esc(recipePreview(picked))}</div>`;
+}
+function pickShared(si, where, id) {
+  ui.sharePick[state.shared[si]] = id;
+  const p = $(`sp-${where}-${si}`); if (p) p.textContent = recipePreview(state.history.find((h) => h.id === id));
+}
+
+// Suggestions appear once meals 1 and 2 are filled, for the shared ingredients those two use.
+function renderShareBox() {
+  const box = $("share-box"); if (!box) return;
+  const first = state.meals.slice(0, 2);
+  if (first.length < 2 || !first.every((m) => m.name.trim()) || !state.shared.length) { box.innerHTML = ""; return; }
+  const planned = new Set([...state.meals, ...state.usedMeals].map((m) => mealKey(m.name)).filter(Boolean));
+  const linesOf = (m) => { const h = findHistory(state, m.name); return ingLines(m.ingredients).length ? ingLines(m.ingredients) : h ? h.ingredients : []; };
+  const rows = [], hidden = [];
+  let matched = 0;
+  state.shared.forEach((ing, si) => {
+    const from = first.filter((m) => usesIngredient(linesOf(m), ing));
+    if (!from.length) return;
+    matched++;
+    const list = recipesUsing(state, ing).filter((h) => !planned.has(mealKey(h.name)));
+    if (!list.length) return;
+    if (state.ignoredShared.includes(ing)) return hidden.push(ing);
+    rows.push(`<div class="sharerow"><p class="hint" style="margin:0 0 6px"><b>${esc(ing)}</b> — also in ${esc(from.map((m) => m.name.trim()).join(" and "))}</p>
+      ${mealSelect(si, list, "plan")}
+      <div class="row2"><button class="btn small" onclick="useShared(${si},'plan')">Use this meal</button><button class="btn small ghost" onclick="ignoreShared(${si})">Ignore</button></div></div>`);
+  });
+  const note = rows.length || hidden.length ? "" : `<p class="hint">${matched ? "No other saved meals use the same shared ingredients." : "Meals 1 and 2 don't use any of your shared ingredients."}</p>`;
+  box.innerHTML = `<h3>💡 Suggested meals</h3>${rows.join("")}${note}` +
+    (hidden.length ? `<button class="link" style="padding-left:0" onclick="showIgnored()">Show ignored (${esc(hidden.join(", "))})</button>` : "");
+}
+function ignoreShared(si) { const ing = state.shared[si]; if (!state.ignoredShared.includes(ing)) state.ignoredShared.push(ing); touch(); renderShareBox(); }
+function showIgnored() { state.ignoredShared = []; touch(); renderShareBox(); }
+
+// Put the chosen meal in the first empty slot (after meals 1 and 2 when coming from the planner).
+function useShared(si, where) {
+  const id = ui.sharePick[state.shared[si]], h = state.history.find((x) => x.id === id);
+  if (!h) return toast("Choose a meal from the list first");
+  if (where === "tab") return useMeal(id);
+  if (state.meals.some((m) => mealKey(m.name) === mealKey(h.name))) return toast("Already in this week's plan");
+  let i = state.meals.findIndex((m, k) => k >= 2 && !m.name.trim() && !String(m.ingredients || "").trim());
+  if (i < 0) {
+    if (state.meals.length >= MAX_SLOTS) return alert("The Meal planner is full — clear a slot first.");
+    if (!confirm(`All your meal slots are full. Add one more for "${h.name}"?`)) return;
+    state.meals.push(emptyMeal()); i = state.meals.length - 1; state.mealCount = state.meals.length;
+  }
+  delete ui.sharePick[state.shared[si]];
+  ui.openMeals.add(i); rPlanner(); fillFromHistory(i, h, { override: true }); toast(`Added to meal ${i + 1}`);
+}
+
+function rShared() {
+  const known = new Map();               // ingredient -> number of saved meals using it
+  state.history.forEach((h) => new Set(h.ingredients.map(cleanItem)).forEach((k) => k && known.set(k, (known.get(k) || 0) + 1)));
+  const have = new Set(state.shared.map(words));
+  const common = [...known].filter(([k, n]) => n > 1 && !have.has(words(k))).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10);
+  $("v-shared").innerHTML = bar("Shared Ingredients") +
+    `<p class="sub">Ingredients you like to use across more than one meal. When meals 1 and 2 in the Meal planner use one, you'll be offered other meals that use it too.</p>
+     <div class="card"><h3>Add an ingredient</h3>
+       <div class="row2"><input type="text" id="sh-new" list="sh-known" placeholder="e.g. Chicken Thighs" autocomplete="off" onkeydown="if(event.key==='Enter')addShared()"><button class="btn small ghost" style="flex:0 0 auto" onclick="addShared()">Add</button></div>
+       <datalist id="sh-known">${[...known.keys()].sort().map((k) => `<option value="${esc(k)}">`).join("")}</datalist>
+       ${common.length ? `<p class="hint">Used in more than one saved meal — tap to add:</p><div class="sugs">${common.map(([k, n]) => `<button class="sug" data-ing="${esc(k)}" onclick="addShared(this.dataset.ing)">${esc(k)} <small>×${n}</small></button>`).join("")}</div>` : ""}</div>` +
+    (state.shared.length ? state.shared.map((ing, si) => {
+      const list = recipesUsing(state, ing);
+      return `<div class="card"><div class="secthead" style="margin:0 0 8px"><h2>${esc(ing)}</h2><button class="link" style="color:var(--danger)" onclick="removeShared(${si})">Remove</button></div>
+        ${list.length ? `${mealSelect(si, list, "tab")}<button class="btn small" style="margin-top:8px" onclick="useShared(${si},'tab')">Add to this week's plan</button>` : '<p class="hint" style="margin:0">No saved meals use this yet.</p>'}</div>`;
+    }).join("") : '<p class="hint">No shared ingredients yet.</p>') +
+    `<div class="syncline"></div>`;
+}
+function addShared(value) {
+  const v = tidy(value === undefined ? $("sh-new").value : value); if (!v) return;
+  if (state.shared.some((s) => words(s) === words(v))) return toast("Already on the list");
+  state.shared.push(v); touch(); rShared();
+}
+function removeShared(si) {
+  const [ing] = state.shared.splice(si, 1);
+  state.ignoredShared = state.ignoredShared.filter((x) => x !== ing); delete ui.sharePick[ing]; touch(); rShared();
+}
+
 // Drop a previous meal into the first empty slot of this week's plan, with its saved ingredients.
 function useMeal(id) {
   const h = state.history.find((x) => x.id === id); if (!h) return;
