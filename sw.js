@@ -1,5 +1,5 @@
 // Network-first: always fetch the newest app files, fall back to the saved copy only when offline.
-const CACHE = "weekly-shop-v2";
+const CACHE = "weekly-shop-v3";
 const ASSETS = ["./", "./index.html", "./app.js", "./seed.js", "./manifest.json"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS))); self.skipWaiting(); });
 self.addEventListener("activate", (e) => {
