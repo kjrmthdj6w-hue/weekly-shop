@@ -527,7 +527,7 @@ function rPlanner() {
         <div class="row2"><input type="text" id="xi-${i}" placeholder="Add an extra…" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();addExtra(${i})}"><button class="btn small ghost" style="flex:0 0 auto" onclick="addExtra(${i})">Add</button></div>
         <div class="row2" style="justify-content:flex-start"><button class="link" onclick="clearMeal(${i})">Clear this meal</button>${state.meals.length > 1 ? `<button class="link" style="color:var(--danger)" onclick="removeSlot(${i})">Remove this slot</button>` : ""}</div>
       </div></div>`);
-  meals.splice(Math.min(2, meals.length), 0, `<div class="sharebox" id="share-box"></div>`);
+  meals.push(`<div class="sharebox" id="share-box"></div>`);   // renderShareBox() moves it above the next empty slot
   const misc = state.misc.map((x, i) => `<button class="chip ${x.selected ? "on" : ""}" onclick="${ui.editMisc ? `delMisc(${i})` : `toggleMisc(${i})`}">${esc(x.name)}${ui.editMisc ? '<span class="x">✕</span>' : ""}</button>`).join("");
   $("v-planner").innerHTML = bar("Meal planner") +
     `<div class="card countcard"><div><b>Meals this week</b><small>Sets how many meal slots are below</small></div>
@@ -1059,17 +1059,22 @@ function pickShared(si, where, id) {
   const p = $(`sp-${where}-${si}`); if (p) p.textContent = recipePreview(state.history.find((h) => h.id === id));
 }
 
-// Suggestions appear once meals 1 and 2 are filled, for the shared ingredients those two use.
+const slotEmpty = (m) => !m.name.trim() && !String(m.ingredients || "").trim();
+
+// Suggestions are for the next empty slot, based on the shared ingredients used by ANY meal already entered.
+// So meal 2 draws on meal 1, meal 3 on meals 1-2, and so on up to the last slot.
 function renderShareBox() {
   const box = $("share-box"); if (!box) return;
-  const first = state.meals.slice(0, 2);
-  if (first.length < 2 || !first.every((m) => m.name.trim()) || !state.shared.length) { box.innerHTML = ""; return; }
+  const next = state.meals.findIndex(slotEmpty);
+  const sources = state.meals.filter((m) => m.name.trim());
+  placeShareBox(box, next);
+  if (next < 0 || !sources.length || !state.shared.length) { box.innerHTML = ""; return; }
   const planned = new Set([...state.meals, ...state.usedMeals].map((m) => mealKey(m.name)).filter(Boolean));
   const linesOf = (m) => { const h = findHistory(state, m.name); return ingLines(m.ingredients).length ? ingLines(m.ingredients) : h ? h.ingredients : []; };
   const rows = [], hidden = [];
   let matched = 0;
   state.shared.forEach((ing, si) => {
-    const from = first.filter((m) => usesIngredient(linesOf(m), ing));
+    const from = sources.filter((m) => usesIngredient(linesOf(m), ing));
     if (!from.length) return;
     matched++;
     const list = recipesUsing(state, ing).filter((h) => !planned.has(mealKey(h.name)));
@@ -1079,20 +1084,30 @@ function renderShareBox() {
       ${mealSelect(si, list, "plan")}
       <div class="row2"><button class="btn small" onclick="useShared(${si},'plan')">Use this meal</button><button class="btn small ghost" onclick="ignoreShared(${si})">Ignore</button></div></div>`);
   });
-  const note = rows.length || hidden.length ? "" : `<p class="hint">${matched ? "No other saved meals use the same shared ingredients." : "Meals 1 and 2 don't use any of your shared ingredients."}</p>`;
-  box.innerHTML = `<h3>💡 Suggested meals</h3>${rows.join("")}${note}` +
+  const note = rows.length || hidden.length ? "" : `<p class="hint">${matched ? "No other saved meals use the same shared ingredients." : "The meals entered so far don't use any of your shared ingredients."}</p>`;
+  box.innerHTML = `<h3>💡 Suggestions for meal ${next + 1}</h3>${rows.join("")}${note}` +
     (hidden.length ? `<button class="link" style="padding-left:0" onclick="showIgnored()">Show ignored (${esc(hidden.join(", "))})</button>` : "");
 }
 function ignoreShared(si) { const ing = state.shared[si]; if (!state.ignoredShared.includes(ing)) state.ignoredShared.push(ing); touch(); renderShareBox(); }
 function showIgnored() { state.ignoredShared = []; touch(); renderShareBox(); }
 
-// Put the chosen meal in the first empty slot (after meals 1 and 2 when coming from the planner).
+// Keep the box just above the slot it is suggesting for, without making the field being typed in jump.
+function placeShareBox(box, next) {
+  const slot = next < 0 ? null : $("meal-" + next);
+  if (!slot || box.nextElementSibling === slot) return;
+  const field = document.activeElement && document.activeElement.closest(".meal") ? document.activeElement : null;
+  const before = field ? field.getBoundingClientRect().top : 0;
+  slot.before(box);
+  if (field) window.scrollBy(0, field.getBoundingClientRect().top - before);
+}
+
+// Put the chosen meal in the first empty slot.
 function useShared(si, where) {
   const id = ui.sharePick[state.shared[si]], h = state.history.find((x) => x.id === id);
   if (!h) return toast("Choose a meal from the list first");
   if (where === "tab") return useMeal(id);
   if (state.meals.some((m) => mealKey(m.name) === mealKey(h.name))) return toast("Already in this week's plan");
-  let i = state.meals.findIndex((m, k) => k >= 2 && !m.name.trim() && !String(m.ingredients || "").trim());
+  let i = state.meals.findIndex(slotEmpty);
   if (i < 0) {
     if (state.meals.length >= MAX_SLOTS) return alert("The Meal planner is full — clear a slot first.");
     if (!confirm(`All your meal slots are full. Add one more for "${h.name}"?`)) return;
@@ -1108,7 +1123,7 @@ function rShared() {
   const have = new Set(state.shared.map(words));
   const common = [...known].filter(([k, n]) => n > 1 && !have.has(words(k))).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10);
   $("v-shared").innerHTML = bar("Shared Ingredients") +
-    `<p class="sub">Ingredients you like to use across more than one meal. When meals 1 and 2 in the Meal planner use one, you'll be offered other meals that use it too.</p>
+    `<p class="sub">Ingredients you like to use across more than one meal. When a meal in the Meal planner uses one, you'll be offered other meals that use it for your next empty slot.</p>
      <div class="card"><h3>Add an ingredient</h3>
        <div class="row2"><input type="text" id="sh-new" list="sh-known" placeholder="e.g. Chicken Thighs" autocomplete="off" onkeydown="if(event.key==='Enter')addShared()"><button class="btn small ghost" style="flex:0 0 auto" onclick="addShared()">Add</button></div>
        <datalist id="sh-known">${[...known.keys()].sort().map((k) => `<option value="${esc(k)}">`).join("")}</datalist>
